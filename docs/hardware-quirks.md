@@ -88,10 +88,11 @@ Skylake on, including Lunar Lake, Battlemage and Panther Lake. Vulkan Video
 is not used, so no `ANV_DEBUG` flags are needed.
 
 It has run on Panther Lake (Xe3): `gliff-probe gpu`, `surfaces`,
-`roundtrip` and `pipeline` pass, and so does `scripts/e2e.sh`. Earlier
-generations are not yet run. The items below are what the code expects of
-iHD, from the Mesa and libva sources; they are the first things to check, in
-that probe order, when a new generation fails:
+`roundtrip` and `pipeline` pass, and so does `scripts/e2e.sh`. Of the earlier
+generations only Tiger Lake has run, see the end of this section. The items
+below are what the code expects of iHD, from the Mesa and libva sources; they
+are the first things to check, in that probe order, when a new generation
+fails:
 
 - **Entrypoint.** On Gen12 and later iHD offers `VAEntrypointEncSliceLP`
   (VDEnc) for H.264, which gliff takes when `EncSlice` is absent. CBR on it
@@ -108,6 +109,25 @@ that probe order, when a new generation fails:
   ffmpeg's convention (NAL header bits plus the unescaped header bits).
 - **Coded buffer status.** `VA_CODED_BUF_STATUS_*` bits are logged; a
   `BAD_BITSTREAM` status fails the encode and the server falls back to CPU.
+
+Tiger Lake (Iris Xe, TGL GT2 in an i7-11370H) with Mesa 26.3.1 and iHD
+26.3.5:
+
+- **Probes.** `gliff-probe gpu`, `surfaces` and `roundtrip` pass. The
+  entrypoint is `VAEntrypointEncSlice`, rate control CQP | CBR | VBR | VCM |
+  ICQ | QVBR | AVBR, packed headers 0x1f, maximum 4096x4096. iHD exports
+  NV12 with modifier 0x100000000000002 and ANV imports it with STORAGE, so
+  the direct split path runs (Y 79.7 dB, UV 79.4 dB). `roundtrip` ran at
+  93.0 fps end to end with a minimum of 51.7 dB.
+- **A session.** As the server of a 1366x768 headless session for an Ivy
+  Bridge client it stayed on the GPU tier.
+- **`pipeline` depends on the frame.** A 2520x1680 desktop frame scored
+  41.4 dB. Hyprland's detailed default wallpaper at 1280x800, the frame
+  `scripts/e2e.sh` captures, scored 34.2 dB in ten runs out of ten (keyframe
+  67007 + 57352 bytes), under the 35 dB bar; the CPU tier scored 33.3 dB on
+  it. `scripts/e2e.sh` therefore stops at a pipeline step here, each time
+  with 35.0 dB: at step 2 in one run of three and at step 7c in the other
+  two.
 
 ## Intel Haswell (hasvk + i965)
 
@@ -182,7 +202,7 @@ Found on a GeForce RTX 5070 Ti, driver 610.57.04, Hyprland on DP-1 at
   stops at the first decode). Only the server side was tested here.
 
 ## Not yet tested anywhere
-- Intel generations between Haswell and Panther Lake.
+- Intel generations between Haswell and Panther Lake other than Tiger Lake.
 - Baseline-profile streams (the CPU tier's output) through the VA-API High
   decode config: radeonsi accepts them, and so does iHD on Panther Lake
   (the e2e cpu-server -> gpu-client case); other drivers are unverified.
