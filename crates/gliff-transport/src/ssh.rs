@@ -33,10 +33,10 @@ pub struct SshStream {
     pub stdout: ChildStdout,
 }
 
-/// Spawn ssh. Compression is off (video is already compressed), the socket
-/// asks for low-latency queuing, and unknown host keys are accepted unless
-/// ssh config says otherwise. stderr is inherited so server logs reach the
-/// client's terminal.
+/// Spawn ssh on a connection of its own. Compression is off (video is
+/// already compressed), the socket asks for low-latency queuing, and unknown
+/// host keys are accepted unless ssh config says otherwise. stderr is
+/// inherited so server logs reach the client's terminal.
 pub fn spawn_ssh(target: &SshTarget) -> std::io::Result<SshStream> {
     let mut cmd = ssh_command(target);
     cmd.stdin(std::process::Stdio::piped());
@@ -60,7 +60,12 @@ fn ssh_command(target: &SshTarget) -> Command {
         .arg("Compression=no")
         .arg("-o")
         .arg("IPQoS=lowdelay")
-        .args(&target.ssh_args);
+        .args(&target.ssh_args)
+        // Never join a connection shared through ssh config's ControlMaster.
+        // A file copy on it holds up every frame and key press, and it can
+        // end with the terminal that opened it.
+        .arg("-o")
+        .arg("ControlPath=none");
     // No terminal to answer the host-key prompt: trust a host on first
     // connect, as typing "yes" would. A changed key still fails. Only when
     // the user's ssh config leaves the default, since -o would override it.
@@ -108,5 +113,18 @@ mod tests {
             .collect();
         let host = args.iter().position(|a| *a == target.host).unwrap();
         assert_eq!(args[host - 1], "--");
+    }
+
+    #[test]
+    fn stream_does_not_share_a_connection() {
+        let cmd = ssh_command(&SshTarget::new("host"));
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        let own = args.iter().position(|a| *a == "ControlPath=none").unwrap();
+        assert_eq!(args[own - 1], "-o");
+        assert!(own < args.iter().position(|a| *a == "--").unwrap());
     }
 }

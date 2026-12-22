@@ -69,11 +69,13 @@ Every crate with `unsafe` documents the safety requirements at each block.
 
 - **SSH is the only transport.** The server opens no port in production; the
   client spawns `ssh -T host gliff-server --stdio` and the protocol runs over
-  that pipe. `--listen`/`--connect` exist for local development only and have no
-  auth. Each frame is a header (body and payload lengths), a CBOR message with
-  numeric keys, then any payload; large video and cursor payloads ride outside
-  the CBOR body so the encoder output is sent with `write_vectored` and read
-  straight into the decoder.
+  that pipe. The stream has a connection of its own (`ControlPath=none`): on
+  one shared through ssh's `ControlMaster`, a file copy holds up every frame
+  and key press. `--listen`/`--connect` exist for local development only and
+  have no auth. Each frame is a header (body and payload lengths), a CBOR
+  message with numeric keys, then any payload; large video and cursor payloads
+  ride outside the CBOR body so the encoder output is sent with
+  `write_vectored` and read straight into the decoder.
 
 - **The protocol evolves without version bumps.** Peers ignore fields they do
   not know and skip whole messages they do not know, since the frame header
