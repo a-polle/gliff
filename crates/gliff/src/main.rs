@@ -172,6 +172,11 @@ struct Session {
     gave_up: Cell<bool>,
     /// A backoff timer is waiting before the next reconnect attempt.
     retry_pending: Cell<bool>,
+    /// This tab has streamed at least once, so a failure is worth retrying
+    /// until it comes back.
+    has_connected: Cell<bool>,
+    /// This outage has already taken the window out of fullscreen.
+    left_fullscreen: Cell<bool>,
     /// Recorded in the config on the first successful connect.
     remembered: Cell<bool>,
     /// The server is streaming: set by its Connected status, cleared when
@@ -222,6 +227,8 @@ impl Session {
             last_error: RefCell::new(None),
             gave_up: Cell::new(false),
             retry_pending: Cell::new(false),
+            has_connected: Cell::new(false),
+            left_fullscreen: Cell::new(false),
             remembered: Cell::new(false),
             connected: Cell::new(false),
             headless: Cell::new(false),
@@ -1454,6 +1461,14 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
 /// while continuing to reconnect in the background.
 const UNFULLSCREEN_AFTER: u32 = 5;
 
+/// How often a tab that never connected is retried. A wrong password or a
+/// mistyped host must not keep prompting or get the client banned.
+const FIRST_CONNECT_RETRIES: u32 = 5;
+
+fn keeps_trying(has_connected: bool, attempt: u32) -> bool {
+    has_connected || attempt <= FIRST_CONNECT_RETRIES
+}
+
 /// Exponential backoff capped at 10 s: 0.5 s, 1 s, 2 s, 4 s, 8 s, 10 s, ...
 fn reconnect_delay(attempt: u32) -> Duration {
     let shift = attempt.saturating_sub(1).min(5);
@@ -1474,15 +1489,20 @@ fn remember_machine(ui: &Rc<App>, s: &Session) {
     refresh_tabs(ui);
 }
 
-/// Schedule a persistent reconnect with exponential backoff. Short drops keep
-/// fullscreen intact; longer outages unfullscreen once so the user is not
-/// trapped on a dead screen, while still reconnecting automatically.
+/// Schedule a reconnect with exponential backoff, without end once the tab has
+/// connected. Short drops keep fullscreen intact; longer outages unfullscreen
+/// once so the user is not trapped on a dead screen.
 fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Option<&str>) {
     let n = s.retries.get().saturating_add(1);
     s.retries.set(n);
     s.retry_pending.set(true);
     if let Some(error) = error {
         *s.last_error.borrow_mut() = Some(error.to_owned());
+    }
+    if !keeps_trying(s.has_connected.get(), n) {
+        set_status(&ui, &s, &gave_up_status(s.last_error.borrow().as_deref()));
+        give_up(&ui, &s);
+        return;
     }
     let delay = reconnect_delay(n);
     set_status(
@@ -1493,7 +1513,7 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
     glib::timeout_add_local_once(delay, move || {
         if s.generation.get() == generation {
             s.retry_pending.set(false);
-            if n == UNFULLSCREEN_AFTER && is_active(&ui, &s) {
+            if n >= UNFULLSCREEN_AFTER && is_active(&ui, &s) && !s.left_fullscreen.replace(true) {
                 ui.window.unfullscreen();
             }
             start_session(ui, s);
@@ -1501,7 +1521,8 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
     });
 }
 
-/// Stop reconnecting on our own (incompatible protocol or ended by host).
+/// Stop reconnecting on our own (never connected, incompatible protocol or
+/// ended by host).
 fn give_up(ui: &App, s: &Rc<Session>) {
     s.retry_pending.set(false);
     s.gave_up.set(true);
@@ -1515,6 +1536,15 @@ fn connecting_status(error: Option<&str>) -> String {
     match error {
         Some(e) => format!("Error: {e}\nConnecting…"),
         None => "Connecting…".into(),
+    }
+}
+
+/// The status once reconnecting has stopped without ever connecting.
+fn gave_up_status(error: Option<&str>) -> String {
+    let next = "Disconnected — click the tab to reconnect";
+    match error {
+        Some(e) => format!("Error: {e}\n{next}"),
+        None => next.into(),
     }
 }
 
@@ -1644,6 +1674,8 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     s.retries.set(0);
                     s.retry_pending.set(false);
                     s.gave_up.set(false);
+                    s.has_connected.set(true);
+                    s.left_fullscreen.set(false);
                     if !s.connected.replace(true) {
                         refresh_tabs(&ui);
                         send_locks(&ui, &s);
@@ -2922,6 +2954,13 @@ mod tests {
         assert_eq!(reconnect_delay(20), Duration::from_secs(10));
         let until_unfullscreen: Duration = (1..=UNFULLSCREEN_AFTER).map(reconnect_delay).sum();
         assert_eq!(until_unfullscreen, Duration::from_millis(15_500));
+        assert!(keeps_trying(false, FIRST_CONNECT_RETRIES));
+        assert!(!keeps_trying(false, FIRST_CONNECT_RETRIES + 1));
+        assert!(keeps_trying(true, u32::MAX));
+        assert_eq!(
+            gave_up_status(Some(e)),
+            "Error: Connection refused (os error 111)\nDisconnected — click the tab to reconnect"
+        );
     }
 
     #[test]
