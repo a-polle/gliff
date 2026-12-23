@@ -1,8 +1,8 @@
-//! The client's network and decode worker: connect (TCP or ssh), run the
-//! protocol, decode the streams on the GPU, and hand finished display frames
-//! (dmabufs) to the GTK thread. Input commands flow the other way.
+//! The client's network worker and decode thread: connect (TCP or ssh), run
+//! the protocol, decode the streams on the GPU, and hand finished display
+//! frames (dmabufs) to the GTK thread. Input commands flow the other way.
 //!
-//! The Vulkan objects live entirely on this worker thread; only dmabuf fds
+//! The Vulkan objects live entirely on the decode thread; only dmabuf fds
 //! and plain values cross to the GTK thread.
 
 use std::collections::{BTreeSet, VecDeque};
@@ -551,16 +551,15 @@ struct DecodeQueueBudget {
 }
 
 impl DecodeQueueBudget {
-    fn try_push(&mut self, payload_bytes: usize) -> bool {
-        let Some(next_bytes) = self.bytes.checked_add(payload_bytes) else {
-            return false;
-        };
-        if self.frames >= MAX_DECODE_QUEUE_FRAMES || next_bytes > MAX_DECODE_QUEUE_BYTES {
-            return false;
-        }
+    /// False while the socket must not be read, so TCP backpressure holds
+    /// the sender.
+    fn has_room(&self) -> bool {
+        self.frames < MAX_DECODE_QUEUE_FRAMES && self.bytes < MAX_DECODE_QUEUE_BYTES
+    }
+
+    fn push(&mut self, payload_bytes: usize) {
         self.frames += 1;
-        self.bytes = next_bytes;
-        true
+        self.bytes = self.bytes.saturating_add(payload_bytes);
     }
 
     fn release(&mut self, payload_bytes: usize) {
@@ -927,8 +926,7 @@ where
         }
     };
 
-    let (decode_tx, decode_rx) =
-        std::sync::mpsc::sync_channel::<DecodeCmd>(MAX_DECODE_QUEUE_FRAMES + 8);
+    let (decode_tx, decode_rx) = std::sync::mpsc::channel::<DecodeCmd>();
     let (decode_res_tx, mut decode_res_rx) = unbounded_channel::<DecodeResult>();
     std::thread::Builder::new()
         .name("gliff-decode".into())
@@ -937,7 +935,7 @@ where
 
     let (cfg_tx, cfg_rx) = tokio::sync::oneshot::channel();
     decode_tx
-        .try_send(DecodeCmd::Configure {
+        .send(DecodeCmd::Configure {
             cfg,
             pipeline,
             reply: cfg_tx,
@@ -1014,7 +1012,7 @@ where
                         }
                         Some(ToWorker::Send(m)) => m,
                         Some(ToWorker::Zoom(z)) => {
-                            let _ = decode_zoom.try_send(DecodeCmd::Zoom(z));
+                            let _ = decode_zoom.send(DecodeCmd::Zoom(z));
                             continue;
                         }
                         Some(other) => {
@@ -1045,7 +1043,7 @@ where
 
     loop {
         let read = tokio::select! {
-            read = reader.read_msg::<ServerMsg>() => read,
+            read = reader.read_msg::<ServerMsg>(), if decode_budget.has_room() => read,
             // Only the UI closing ends it here: the input task also drops its
             // sender when a write fails, which the writes arm reports.
             Ok(()) = &mut ui_gone, if !ui_gone.is_terminated() => return Ok(()),
@@ -1114,7 +1112,7 @@ where
             }
             _ = tokio::time::sleep_until(drain_at), if drain_pending => {
                 drain_pending = false;
-                let _ = decode_tx.try_send(DecodeCmd::IdleDrain);
+                let _ = decode_tx.send(DecodeCmd::IdleDrain);
                 continue;
             }
         };
@@ -1138,22 +1136,17 @@ where
                     Bytes::new()
                 };
                 let payload_bytes = main.len() + aux.len();
-                if !decode_budget.try_push(payload_bytes) {
-                    anyhow::bail!("decode queue overflow");
-                }
+                decode_budget.push(payload_bytes);
                 drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
                 drain_pending = true;
-                match decode_tx.try_send(DecodeCmd::Frame {
+                match decode_tx.send(DecodeCmd::Frame {
                     frame_id,
                     main,
                     aux,
                     geometry: cfg.geometry(),
                 }) {
                     Ok(()) => {}
-                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                        anyhow::bail!("decode queue overflow");
-                    }
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    Err(_) => {
                         anyhow::bail!("decode thread exited");
                     }
                 }
@@ -1178,16 +1171,13 @@ where
                 )?;
                 cfg = next;
                 let (cfg_tx, cfg_rx) = tokio::sync::oneshot::channel();
-                match decode_tx.try_send(DecodeCmd::Configure {
+                match decode_tx.send(DecodeCmd::Configure {
                     cfg: next,
                     pipeline,
                     reply: cfg_tx,
                 }) {
                     Ok(()) => {}
-                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                        anyhow::bail!("decode queue overflow");
-                    }
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    Err(_) => {
                         anyhow::bail!("decode thread exited");
                     }
                 }
@@ -1776,6 +1766,52 @@ mod session_tests {
     }
 
     #[test]
+    fn a_burst_of_small_frames_is_decoded_not_refused() {
+        let (w, h) = (1280, 720);
+        let mut encoder = gliff_sw::Encoder::new(
+            gliff_sw::EncoderSettings {
+                width: w,
+                height: h,
+                bitrate: 2_000_000,
+                framerate: 60,
+            },
+            false,
+        )
+        .unwrap();
+        let bgra: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8).collect();
+        let packets: Vec<Vec<u8>> = (0..60)
+            .map(|i| encoder.encode_bgra(&bgra, i == 0).unwrap().main.to_vec())
+            .collect();
+        eprintln!(
+            "burst bytes: {}",
+            packets.iter().map(Vec::len).sum::<usize>()
+        );
+        let ended = with_session(|mut server| async move {
+            server.handshake(config((w, h), (w, h))).await;
+            server.statuses_until(connected).await;
+            for (i, data) in packets.iter().enumerate() {
+                let frame = ServerMsg::VideoFrame {
+                    frame_id: i as u64,
+                    pts_us: 0,
+                    keyframe: i == 0,
+                    damage: Vec::new(),
+                    data_len: data.len() as u32,
+                    aux_len: 0,
+                };
+                server
+                    .wr
+                    .write_msg_with_payloads(&frame, &[data])
+                    .await
+                    .unwrap();
+            }
+            server
+                .expect(|m| matches!(m, ClientMsg::FrameAck { frame_id: 59, .. }))
+                .await;
+        });
+        ended.unwrap();
+    }
+
+    #[test]
     fn a_new_stream_size_does_not_request_an_extra_keyframe() {
         with_session(|mut server| async move {
             server.handshake(config((1920, 1080), (1920, 1080))).await;
@@ -1938,20 +1974,21 @@ mod session_tests {
     }
 
     #[test]
-    fn decode_queue_budget_bounds_frames_and_bytes() {
+    fn decode_queue_budget_closes_on_frames_or_bytes() {
         let mut budget = DecodeQueueBudget::default();
         for _ in 0..MAX_DECODE_QUEUE_FRAMES {
-            assert!(budget.try_push(1024));
+            assert!(budget.has_room());
+            budget.push(1024);
         }
-        assert!(!budget.try_push(1024));
+        assert!(!budget.has_room());
         budget.release(1024);
-        assert!(budget.try_push(1024));
+        assert!(budget.has_room());
 
         let mut byte_budget = DecodeQueueBudget::default();
-        assert!(byte_budget.try_push(MAX_DECODE_QUEUE_BYTES));
-        assert!(!byte_budget.try_push(1));
+        byte_budget.push(MAX_DECODE_QUEUE_BYTES);
+        assert!(!byte_budget.has_room());
         byte_budget.release(MAX_DECODE_QUEUE_BYTES);
-        assert!(byte_budget.try_push(1));
+        assert!(byte_budget.has_room());
     }
 
     #[test]
