@@ -170,6 +170,8 @@ struct Session {
     last_error: RefCell<Option<String>>,
     /// Automatic reconnects have given up; selecting the tab tries again.
     gave_up: Cell<bool>,
+    /// A backoff timer is waiting before the next reconnect attempt.
+    retry_pending: Cell<bool>,
     /// Recorded in the config on the first successful connect.
     remembered: Cell<bool>,
     /// The server is streaming: set by its Connected status, cleared when
@@ -219,6 +221,7 @@ impl Session {
             retries: Cell::new(0),
             last_error: RefCell::new(None),
             gave_up: Cell::new(false),
+            retry_pending: Cell::new(false),
             remembered: Cell::new(false),
             connected: Cell::new(false),
             headless: Cell::new(false),
@@ -1120,9 +1123,10 @@ fn install_drag_autoscroll(scroller: &gtk::ScrolledWindow) {
 fn select_tab(ui: &Rc<App>, name: &str) {
     match find_session(ui, name) {
         Some(s) => {
-            if s.gave_up.get() || (!s.connected.get() && s.retries.get() > 0) {
+            if s.gave_up.get() || s.retry_pending.get() {
                 s.retries.set(0);
                 s.gave_up.set(false);
+                s.retry_pending.set(false);
                 start_session(ui.clone(), s.clone());
             }
             show_session(ui, &s);
@@ -1194,6 +1198,7 @@ fn stop_session(ui: &Rc<App>, name: &str) {
     // Bumping the generation stops its pollers and pending reconnects, and
     // dropping the sender closes the worker's input, which ends it.
     s.generation.set(s.generation.get() + 1);
+    s.retry_pending.set(false);
     s.input_tx.borrow_mut().take();
     ui.transfers.clear_connection(s.conn.get());
     s.last_frame.borrow_mut().take();
@@ -1412,6 +1417,7 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     s.reset_resize();
     let generation = s.generation.get() + 1;
     s.generation.set(generation);
+    s.retry_pending.set(false);
     ui.transfers.clear_connection(s.conn.get());
     let conn = ui.connections.get() + 1;
     ui.connections.set(conn);
@@ -1474,11 +1480,9 @@ fn remember_machine(ui: &Rc<App>, s: &Session) {
 fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Option<&str>) {
     let n = s.retries.get().saturating_add(1);
     s.retries.set(n);
+    s.retry_pending.set(true);
     if let Some(error) = error {
         *s.last_error.borrow_mut() = Some(error.to_owned());
-    }
-    if n == UNFULLSCREEN_AFTER && is_active(&ui, &s) {
-        ui.window.unfullscreen();
     }
     let delay = reconnect_delay(n);
     set_status(
@@ -1488,6 +1492,10 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
     );
     glib::timeout_add_local_once(delay, move || {
         if s.generation.get() == generation {
+            s.retry_pending.set(false);
+            if n == UNFULLSCREEN_AFTER && is_active(&ui, &s) {
+                ui.window.unfullscreen();
+            }
             start_session(ui, s);
         }
     });
@@ -1495,6 +1503,7 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
 
 /// Stop reconnecting on our own (incompatible protocol or ended by host).
 fn give_up(ui: &App, s: &Rc<Session>) {
+    s.retry_pending.set(false);
     s.gave_up.set(true);
     if is_active(ui, s) {
         ui.window.unfullscreen();
@@ -1633,6 +1642,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     s.resize_requested.set((0, 0));
                     s.last_error.borrow_mut().take();
                     s.retries.set(0);
+                    s.retry_pending.set(false);
                     s.gave_up.set(false);
                     if !s.connected.replace(true) {
                         refresh_tabs(&ui);
@@ -2910,6 +2920,8 @@ mod tests {
         assert_eq!(reconnect_delay(5), Duration::from_secs(8));
         assert_eq!(reconnect_delay(6), Duration::from_secs(10));
         assert_eq!(reconnect_delay(20), Duration::from_secs(10));
+        let until_unfullscreen: Duration = (1..=UNFULLSCREEN_AFTER).map(reconnect_delay).sum();
+        assert_eq!(until_unfullscreen, Duration::from_millis(15_500));
     }
 
     #[test]
