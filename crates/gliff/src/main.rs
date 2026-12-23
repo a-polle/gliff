@@ -172,6 +172,9 @@ struct Session {
     last_error: RefCell<Option<String>>,
     /// Automatic reconnects have given up; selecting the tab tries again.
     gave_up: Cell<bool>,
+    /// Wakes the session's `watch_session` task when the session stops or is
+    /// replaced, so a stalled handshake never holds `App` and `Session` alive.
+    wake: RefCell<Option<Arc<Notify>>>,
     /// Recorded in the config on the first successful connect.
     remembered: Cell<bool>,
     /// The server is streaming: set by its Connected status, cleared when
@@ -221,6 +224,7 @@ impl Session {
             retries: Cell::new(0),
             last_error: RefCell::new(None),
             gave_up: Cell::new(false),
+            wake: RefCell::new(None),
             remembered: Cell::new(false),
             connected: Cell::new(false),
             headless: Cell::new(false),
@@ -1193,9 +1197,13 @@ fn stop_session(ui: &Rc<App>, name: &str) {
     if was_active {
         release_pressed_keys(ui);
     }
-    // Bumping the generation stops its pollers and pending reconnects, and
-    // dropping the sender closes the worker's input, which ends it.
+    // Bumping the generation stops its watcher and pending reconnects,
+    // waking the watcher immediately if the worker is stalled, and dropping
+    // the sender closes the worker's input, which ends it.
     s.generation.set(s.generation.get() + 1);
+    if let Some(wake) = s.wake.borrow_mut().take() {
+        wake.notify_one();
+    }
     s.input_tx.borrow_mut().take();
     ui.transfers.clear_connection(s.conn.get());
     s.last_frame.borrow_mut().take();
@@ -1416,6 +1424,9 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     s.reset_resize();
     let generation = s.generation.get() + 1;
     s.generation.set(generation);
+    if let Some(prev) = s.wake.borrow_mut().replace(wake.clone()) {
+        prev.notify_one();
+    }
     ui.transfers.clear_connection(s.conn.get());
     let conn = ui.connections.get() + 1;
     ui.connections.set(conn);
@@ -1534,6 +1545,9 @@ fn watch_session(
 ) {
     glib::MainContext::default().spawn_local(async move {
         loop {
+            if s.generation.get() != generation {
+                break;
+            }
             wake.notified().await;
             if s.generation.get() != generation {
                 break;

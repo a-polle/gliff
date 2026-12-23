@@ -529,6 +529,46 @@ fn tier_label(pipeline: Option<VideoPipeline>, decoder: &VideoDecoder) -> String
     format!("{server}→{}", decoder.label())
 }
 
+/// The actual decode device name for logs, reflecting CPU fallback when GPU
+/// decoder creation fails.
+fn decode_device(gpu: &Option<Arc<Gpu>>, decoder: &VideoDecoder) -> String {
+    match decoder {
+        VideoDecoder::Gpu(_) => gpu.as_ref().map_or("gpu", |g| g.name.as_str()).to_owned(),
+        VideoDecoder::Cpu(_) => "cpu".to_owned(),
+    }
+}
+
+/// Local bounds on queued video frames waiting for the decode thread, so a
+/// misbehaving peer sending faster than we decode cannot grow client memory
+/// without limit.
+const MAX_DECODE_QUEUE_FRAMES: usize = 32;
+const MAX_DECODE_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct DecodeQueueBudget {
+    frames: usize,
+    bytes: usize,
+}
+
+impl DecodeQueueBudget {
+    fn try_push(&mut self, payload_bytes: usize) -> bool {
+        let Some(next_bytes) = self.bytes.checked_add(payload_bytes) else {
+            return false;
+        };
+        if self.frames >= MAX_DECODE_QUEUE_FRAMES || next_bytes > MAX_DECODE_QUEUE_BYTES {
+            return false;
+        }
+        self.frames += 1;
+        self.bytes = next_bytes;
+        true
+    }
+
+    fn release(&mut self, payload_bytes: usize) {
+        self.frames = self.frames.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(payload_bytes);
+    }
+}
+
 /// Track held keys for an older server without `client-repeat`, returning true
 /// for auto-repeat presses that should be dropped.
 fn is_legacy_repeat(held_keys: &mut BTreeSet<u32>, keycode: u32, pressed: bool) -> bool {
@@ -544,7 +584,7 @@ enum DecodeCmd {
     Configure {
         cfg: Config,
         pipeline: Option<VideoPipeline>,
-        reply: tokio::sync::oneshot::Sender<anyhow::Result<String>>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<(String, String)>>,
     },
     Frame {
         frame_id: u64,
@@ -600,9 +640,10 @@ fn decode_worker(
                     match new_decoder(&gpu, next.chroma, next.stream.0, next.stream.1) {
                         Ok(d) => {
                             let label = tier_label(pipeline, &d);
+                            let device = decode_device(&gpu, &d);
                             decoder = Some(d);
                             in_decoder.clear();
-                            let _ = reply.send(Ok(label));
+                            let _ = reply.send(Ok((label, device)));
                         }
                         Err(e) => {
                             let _ = reply.send(Err(e));
@@ -610,11 +651,11 @@ fn decode_worker(
                         }
                     }
                 } else {
-                    let label = decoder
+                    let info = decoder
                         .as_ref()
-                        .map(|d| tier_label(pipeline, d))
+                        .map(|d| (tier_label(pipeline, d), decode_device(&gpu, d)))
                         .unwrap_or_default();
-                    let _ = reply.send(Ok(label));
+                    let _ = reply.send(Ok(info));
                 }
             }
             DecodeCmd::Frame {
@@ -807,7 +848,6 @@ where
     let mut writer = Framed::new(wr);
 
     let gpu = open_gpu(video);
-    let decode_on = gpu.as_ref().map_or("cpu", |g| g.name.as_str()).to_owned();
     let caps = ClientCaps {
         codecs: vec![Codec::H264],
         max_width: MAX_STREAM.0,
@@ -887,7 +927,8 @@ where
         }
     };
 
-    let (decode_tx, decode_rx) = std::sync::mpsc::channel::<DecodeCmd>();
+    let (decode_tx, decode_rx) =
+        std::sync::mpsc::sync_channel::<DecodeCmd>(MAX_DECODE_QUEUE_FRAMES + 8);
     let (decode_res_tx, mut decode_res_rx) = unbounded_channel::<DecodeResult>();
     std::thread::Builder::new()
         .name("gliff-decode".into())
@@ -896,13 +937,13 @@ where
 
     let (cfg_tx, cfg_rx) = tokio::sync::oneshot::channel();
     decode_tx
-        .send(DecodeCmd::Configure {
+        .try_send(DecodeCmd::Configure {
             cfg,
             pipeline,
             reply: cfg_tx,
         })
         .map_err(|_| anyhow::anyhow!("decode thread exited"))?;
-    let mut video_label = cfg_rx
+    let (mut video_label, decode_on) = cfg_rx
         .await
         .map_err(|_| anyhow::anyhow!("decode thread exited"))??;
     let _ = status.send(Status::Connected {
@@ -973,7 +1014,7 @@ where
                         }
                         Some(ToWorker::Send(m)) => m,
                         Some(ToWorker::Zoom(z)) => {
-                            let _ = decode_zoom.send(DecodeCmd::Zoom(z));
+                            let _ = decode_zoom.try_send(DecodeCmd::Zoom(z));
                             continue;
                         }
                         Some(other) => {
@@ -995,6 +1036,7 @@ where
     let mut bytes_since = 0u64;
     let mut decode_ms_acc = 0f32;
     let mut last_report = Instant::now();
+    let mut decode_budget = DecodeQueueBudget::default();
 
     const IDLE_DRAIN: Duration = Duration::from_millis(150);
     let mut drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
@@ -1015,6 +1057,7 @@ where
                         bytes,
                         produced_picture,
                     } => {
+                        decode_budget.release(bytes as usize);
                         let _ = out_tx.send((
                             ClientMsg::FrameAck {
                                 frame_id,
@@ -1071,7 +1114,7 @@ where
             }
             _ = tokio::time::sleep_until(drain_at), if drain_pending => {
                 drain_pending = false;
-                let _ = decode_tx.send(DecodeCmd::IdleDrain);
+                let _ = decode_tx.try_send(DecodeCmd::IdleDrain);
                 continue;
             }
         };
@@ -1094,16 +1137,26 @@ where
                 } else {
                     Bytes::new()
                 };
+                let payload_bytes = main.len() + aux.len();
+                if !decode_budget.try_push(payload_bytes) {
+                    anyhow::bail!("decode queue overflow");
+                }
                 drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
                 drain_pending = true;
-                decode_tx
-                    .send(DecodeCmd::Frame {
-                        frame_id,
-                        main,
-                        aux,
-                        geometry: cfg.geometry(),
-                    })
-                    .map_err(|_| anyhow::anyhow!("decode thread exited"))?;
+                match decode_tx.try_send(DecodeCmd::Frame {
+                    frame_id,
+                    main,
+                    aux,
+                    geometry: cfg.geometry(),
+                }) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                        anyhow::bail!("decode queue overflow");
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        anyhow::bail!("decode thread exited");
+                    }
+                }
             }
             ServerMsg::StreamConfig {
                 width,
@@ -1125,14 +1178,20 @@ where
                 )?;
                 cfg = next;
                 let (cfg_tx, cfg_rx) = tokio::sync::oneshot::channel();
-                decode_tx
-                    .send(DecodeCmd::Configure {
-                        cfg: next,
-                        pipeline,
-                        reply: cfg_tx,
-                    })
-                    .map_err(|_| anyhow::anyhow!("decode thread exited"))?;
-                video_label = cfg_rx
+                match decode_tx.try_send(DecodeCmd::Configure {
+                    cfg: next,
+                    pipeline,
+                    reply: cfg_tx,
+                }) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                        anyhow::bail!("decode queue overflow");
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        anyhow::bail!("decode thread exited");
+                    }
+                }
+                (video_label, _) = cfg_rx
                     .await
                     .map_err(|_| anyhow::anyhow!("decode thread exited"))??;
                 let _ = status.send(Status::Connected {
@@ -1876,5 +1935,28 @@ mod session_tests {
             ));
             assert!(matches!(m3, ClientMsg::PointerMotion { x, y } if x == 7.0 && y == 8.0));
         });
+    }
+
+    #[test]
+    fn decode_queue_budget_bounds_frames_and_bytes() {
+        let mut budget = DecodeQueueBudget::default();
+        for _ in 0..MAX_DECODE_QUEUE_FRAMES {
+            assert!(budget.try_push(1024));
+        }
+        assert!(!budget.try_push(1024));
+        budget.release(1024);
+        assert!(budget.try_push(1024));
+
+        let mut byte_budget = DecodeQueueBudget::default();
+        assert!(byte_budget.try_push(MAX_DECODE_QUEUE_BYTES));
+        assert!(!byte_budget.try_push(1));
+        byte_budget.release(MAX_DECODE_QUEUE_BYTES);
+        assert!(byte_budget.try_push(1));
+    }
+
+    #[test]
+    fn decode_device_reports_cpu_when_decoder_is_cpu() {
+        let cpu = VideoDecoder::Cpu(Box::new(gliff_sw::Decoder::new(false, 320, 240).unwrap()));
+        assert_eq!(decode_device(&None, &cpu), "cpu");
     }
 }
