@@ -1115,12 +1115,12 @@ fn install_drag_autoscroll(scroller: &gtk::ScrolledWindow) {
     scroller.add_controller(motion);
 }
 
-/// Show a machine's tab: switch to its running session, retrying one whose
-/// reconnects gave up, or connect to it.
+/// Show a machine's tab: switch to its running session, retrying immediately
+/// if it is disconnected or gave up, or connect to it.
 fn select_tab(ui: &Rc<App>, name: &str) {
     match find_session(ui, name) {
         Some(s) => {
-            if s.gave_up.get() {
+            if s.gave_up.get() || (!s.connected.get() && s.retries.get() > 0) {
                 s.retries.set(0);
                 s.gave_up.set(false);
                 start_session(ui.clone(), s.clone());
@@ -1444,7 +1444,16 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     poll_status(ui, s, status_rx, generation);
 }
 
-const MAX_RETRIES: u32 = 5;
+/// Unfullscreen once if a disconnect lasts past this many attempts (~15 s),
+/// while continuing to reconnect in the background.
+const UNFULLSCREEN_AFTER: u32 = 5;
+
+/// Exponential backoff capped at 10 s: 0.5 s, 1 s, 2 s, 4 s, 8 s, 10 s, ...
+fn reconnect_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(5);
+    let ms = 500u64.saturating_mul(1u64 << shift).min(10_000);
+    Duration::from_millis(ms)
+}
 
 /// Add the session's machine to the remembered list, and to the ones to
 /// reconnect when the window opens again, once per session. The connected
@@ -1459,33 +1468,32 @@ fn remember_machine(ui: &Rc<App>, s: &Session) {
     refresh_tabs(ui);
 }
 
-/// Schedule a reconnect after a short delay, unless we have exhausted retries.
-/// The status keeps the error that ended the connection, if any, so it stays
-/// on screen while the reconnects run.
+/// Schedule a persistent reconnect with exponential backoff. Short drops keep
+/// fullscreen intact; longer outages unfullscreen once so the user is not
+/// trapped on a dead screen, while still reconnecting automatically.
 fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Option<&str>) {
-    let n = s.retries.get() + 1;
+    let n = s.retries.get().saturating_add(1);
     s.retries.set(n);
     if let Some(error) = error {
         *s.last_error.borrow_mut() = Some(error.to_owned());
     }
+    if n == UNFULLSCREEN_AFTER && is_active(&ui, &s) {
+        ui.window.unfullscreen();
+    }
+    let delay = reconnect_delay(n);
     set_status(
         &ui,
         &s,
-        &reconnect_status(s.last_error.borrow().as_deref(), n),
+        &reconnect_status(s.last_error.borrow().as_deref(), n, delay),
     );
-    if n > MAX_RETRIES {
-        give_up(&ui, &s);
-        return;
-    }
-    glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+    glib::timeout_add_local_once(delay, move || {
         if s.generation.get() == generation {
             start_session(ui, s);
         }
     });
 }
 
-/// Stop reconnecting on our own. A fullscreen window would otherwise keep the
-/// whole screen on a dead stream; a short drop that reconnects leaves it be.
+/// Stop reconnecting on our own (incompatible protocol or ended by host).
 fn give_up(ui: &App, s: &Rc<Session>) {
     s.gave_up.set(true);
     if is_active(ui, s) {
@@ -1503,12 +1511,13 @@ fn connecting_status(error: Option<&str>) -> String {
 
 /// The status for reconnect `attempt`, under the error that ended the
 /// connection, if any.
-fn reconnect_status(error: Option<&str>, attempt: u32) -> String {
-    let next = if attempt > MAX_RETRIES {
-        "Disconnected — click the tab to reconnect".to_string()
+fn reconnect_status(error: Option<&str>, attempt: u32, delay: Duration) -> String {
+    let wait = if delay.as_millis() < 1000 {
+        format!("{} ms", delay.as_millis())
     } else {
-        format!("Reconnecting… (attempt {attempt})")
+        format!("{} s", delay.as_secs())
     };
+    let next = format!("Reconnecting in {wait}… (attempt {attempt}, click tab to retry now)");
     match error {
         Some(e) => format!("Error: {e}\n{next}"),
         None => next,
@@ -2887,14 +2896,20 @@ mod tests {
         );
         assert_eq!(connecting_status(None), "Connecting…");
         assert_eq!(
-            reconnect_status(Some(e), 1),
-            "Error: Connection refused (os error 111)\nReconnecting… (attempt 1)"
+            reconnect_status(Some(e), 1, reconnect_delay(1)),
+            "Error: Connection refused (os error 111)\nReconnecting in 500 ms… (attempt 1, click tab to retry now)"
         );
         assert_eq!(
-            reconnect_status(Some(e), MAX_RETRIES + 1),
-            "Error: Connection refused (os error 111)\nDisconnected — click the tab to reconnect"
+            reconnect_status(None, 2, reconnect_delay(2)),
+            "Reconnecting in 1 s… (attempt 2, click tab to retry now)"
         );
-        assert_eq!(reconnect_status(None, 2), "Reconnecting… (attempt 2)");
+        assert_eq!(reconnect_delay(1), Duration::from_millis(500));
+        assert_eq!(reconnect_delay(2), Duration::from_secs(1));
+        assert_eq!(reconnect_delay(3), Duration::from_secs(2));
+        assert_eq!(reconnect_delay(4), Duration::from_secs(4));
+        assert_eq!(reconnect_delay(5), Duration::from_secs(8));
+        assert_eq!(reconnect_delay(6), Duration::from_secs(10));
+        assert_eq!(reconnect_delay(20), Duration::from_secs(10));
     }
 
     #[test]
