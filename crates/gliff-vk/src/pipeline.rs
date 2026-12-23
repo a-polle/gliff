@@ -316,10 +316,12 @@ impl Encoder {
                 Ok(())
             })?;
         // Submit both encodes, then wait: the main stream's readback overlaps
-        // the aux encode on the GPU.
+        // the aux encode on the GPU. Aux packs odd-row U in its top half and
+        // V in its bottom half, so desktop damage rects do not match aux
+        // coordinates and are sent only to the main stream.
         let main_pending = self.main.submit(force_keyframe, dirty_rects)?;
         let aux_pending = match &mut self.aux {
-            Some(a) => Some(a.submit(force_keyframe, dirty_rects)?),
+            Some(a) => Some(a.submit(force_keyframe, &[])?),
             None => None,
         };
         let main = self.main.finish(main_pending)?;
