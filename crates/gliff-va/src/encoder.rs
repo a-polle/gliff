@@ -92,7 +92,11 @@ impl H264Encoder {
             )));
         }
         let rate_control = pick_rate_control(display, caps);
-        let quality_level = pick_quality_level(&display.vendor, caps.quality_range);
+        let quality_level = pick_quality_level(
+            &display.vendor,
+            caps.quality_range,
+            std::env::var("GLIFF_TU").ok().as_deref(),
+        );
         let dirty_enabled = std::env::var("GLIFF_DIRTY_RECTS").map_or(true, |v| v != "0");
         let max_dirty_rects = if dirty_enabled {
             caps.max_dirty_rects as usize
@@ -688,15 +692,13 @@ fn build_dirty_rects(
 /// Choose the quality level (Target Usage). On Intel iHD a higher level is
 /// faster and the fastest one is the default. Other drivers keep their own
 /// default, because the scale differs (i965 gen7 calls level 2 low quality).
-/// `GLIFF_TU` overrides.
-fn pick_quality_level(vendor: &str, range: u32) -> u32 {
+/// `forced` is `GLIFF_TU`, which overrides.
+fn pick_quality_level(vendor: &str, range: u32, forced: Option<&str>) -> u32 {
     if range <= 1 {
         return 0;
     }
-    if let Ok(val) = std::env::var("GLIFF_TU") {
-        if let Ok(n) = val.parse::<u32>() {
-            return if n == 0 { 0 } else { n.clamp(1, range) };
-        }
+    if let Some(Ok(n)) = forced.map(str::parse::<u32>) {
+        return if n == 0 { 0 } else { n.clamp(1, range) };
     }
     if vendor.contains("iHD") {
         range
@@ -798,12 +800,13 @@ mod driver_tests {
 
     #[test]
     fn only_ihd_is_moved_off_its_default_quality_level() {
-        assert_eq!(pick_quality_level("Intel iHD driver", 7), 7);
+        assert_eq!(pick_quality_level("Intel iHD driver", 7, None), 7);
+        assert_eq!(pick_quality_level("Intel iHD driver", 7, Some("1")), 1);
         for vendor in [
             "Intel i965 driver for Intel(R) Ivybridge Mobile",
             "Mesa Gallium",
         ] {
-            assert_eq!(pick_quality_level(vendor, 2), 0);
+            assert_eq!(pick_quality_level(vendor, 2, None), 0);
         }
     }
 
