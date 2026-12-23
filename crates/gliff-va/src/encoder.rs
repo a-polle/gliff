@@ -92,7 +92,7 @@ impl H264Encoder {
             )));
         }
         let rate_control = pick_rate_control(display, caps);
-        let quality_level = pick_quality_level(caps.quality_range);
+        let quality_level = pick_quality_level(&display.vendor, caps.quality_range);
         let dirty_enabled = std::env::var("GLIFF_DIRTY_RECTS").map_or(true, |v| v != "0");
         let max_dirty_rects = if dirty_enabled {
             caps.max_dirty_rects as usize
@@ -414,6 +414,7 @@ impl H264Encoder {
                 rc.rc_flags.bits.set_disable_bit_stuffing(1);
             }
         }
+        let ihd = self.display.vendor.contains("iHD");
         match self.rate_control {
             va::VA_RC_QVBR => {
                 let qf = s.effective_quality_factor();
@@ -423,19 +424,21 @@ impl H264Encoder {
                 rc.min_qp = 16;
                 rc.max_qp = 42;
             }
-            va::VA_RC_VBR => {
+            va::VA_RC_VBR if ihd => {
                 rc.target_percentage = 80;
-                rc.initial_qp = if self.display.vendor.contains("i965") {
-                    I965_VBR_INITIAL_QP
-                } else {
-                    s.effective_quality_factor().clamp(14, 30)
-                };
+                rc.initial_qp = s.effective_quality_factor().clamp(14, 30);
                 rc.min_qp = 16;
                 rc.max_qp = 42;
             }
+            va::VA_RC_VBR => {
+                rc.target_percentage = 100;
+                rc.initial_qp = I965_VBR_INITIAL_QP;
+            }
             _ => {
                 rc.target_percentage = 100;
-                rc.min_qp = 16;
+                if ihd {
+                    rc.min_qp = 16;
+                }
             }
         }
         // SAFETY: as above.
@@ -682,9 +685,11 @@ fn build_dirty_rects(
     Some(out.into_boxed_slice())
 }
 
-/// Choose Target Usage quality level (higher is faster on Intel iHD, default
-/// is the fastest supported level, overridable via `GLIFF_TU`).
-fn pick_quality_level(range: u32) -> u32 {
+/// Choose the quality level (Target Usage). On Intel iHD a higher level is
+/// faster and the fastest one is the default. Other drivers keep their own
+/// default, because the scale differs (i965 gen7 calls level 2 low quality).
+/// `GLIFF_TU` overrides.
+fn pick_quality_level(vendor: &str, range: u32) -> u32 {
     if range <= 1 {
         return 0;
     }
@@ -693,7 +698,11 @@ fn pick_quality_level(range: u32) -> u32 {
             return if n == 0 { 0 } else { n.clamp(1, range) };
         }
     }
-    range
+    if vendor.contains("iHD") {
+        range
+    } else {
+        0
+    }
 }
 
 fn rate_control_label(rc: u32) -> &'static str {
@@ -785,6 +794,17 @@ mod driver_tests {
             "Intel i965 driver for Intel(R) Haswell",
             va::VA_RC_CBR
         ));
+    }
+
+    #[test]
+    fn only_ihd_is_moved_off_its_default_quality_level() {
+        assert_eq!(pick_quality_level("Intel iHD driver", 7), 7);
+        for vendor in [
+            "Intel i965 driver for Intel(R) Ivybridge Mobile",
+            "Mesa Gallium",
+        ] {
+            assert_eq!(pick_quality_level(vendor, 2), 0);
+        }
     }
 
     #[test]
