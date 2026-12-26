@@ -137,9 +137,11 @@ gliff --server-bin 'gliff-server --low-bandwidth' user@host
   drivers and both video paths, and prints PASS or FAIL for each.
 - If ssh cannot find `gliff-server`, give its path:
   `gliff --server-bin /path/to/gliff-server user@host`.
-- gliff logs in itself and does not use a connection your ssh config shares
-  (`ControlMaster`). If the login asks for a password or a code, start gliff
-  from a terminal, where ssh can ask for it.
+- If file copies slow down the picture or closing a terminal drops the
+  session, ssh may be sharing a connection through `ControlMaster`. Run
+  `gliff --dedicated-ssh user@host` to give each tab its own connection.
+  This can require a fresh login, so use a terminal if ssh needs to prompt.
+  Without the flag, your usual ssh settings apply.
 - The server needs the remote user's running Hyprland session, which it
   finds under `XDG_RUNTIME_DIR`, or `/run/user/<uid>` when ssh does not set
   it. If the session is elsewhere, set it through
